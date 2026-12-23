@@ -25,17 +25,18 @@ These are considered a match because the relative path is the same and the filen
 
 ## Requirements
 
-- Rust toolchain (for building from source)
+- [Blood](https://github.com/anomalyco/blood) 0.0.19, the version pinned in `package.blood`. Blood is pre-alpha, so other versions may not compile this.
+- Clang 16+ (on macOS, the Xcode Command Line Tools)
 
 ## Installation
 
 Build from source:
 
 ```bash
-cargo build --release
+blood build -o photo-cleanup
 ```
 
-The binary will be located at `target/release/photo-cleanup`.
+This writes the binary to `./photo-cleanup`.
 
 ## Usage
 
@@ -57,30 +58,39 @@ The CLI provides two subcommands:
 Delete orphaned JPEGs (no RAW present):
 
 ```bash
-target/release/photo-cleanup clean --raw /path/to/raw --compressed /path/to/jpeg
+./photo-cleanup clean --raw /path/to/raw --compressed /path/to/jpeg
 ```
 
 Delete JPEGs that already have a RAW file:
 
 ```bash
-target/release/photo-cleanup clean-matched --raw /path/to/raw --compressed /path/to/jpeg
+./photo-cleanup clean-matched --raw /path/to/raw --compressed /path/to/jpeg
 ```
 
 Preview what would be deleted (recommended first step):
 
 ```bash
-target/release/photo-cleanup clean --raw /path/to/raw --compressed /path/to/jpeg --dry
+./photo-cleanup clean --raw /path/to/raw --compressed /path/to/jpeg --dry
 ```
 
 ### Safety Notes
 
 - Deletions are permanent. Use `--dry` first to verify the files that would be removed.
 - Matching is based on relative path and filename stem only. If you move files between directories, matches may not be detected.
+- A RAW file or directory that can't be read counts as missing, so `clean` deletes its JPEGs. Check that the whole RAW tree is readable (and mounted) first.
 
 ## Development
 
-Run the tool directly with Cargo:
+Run the tests, the type checker and the linter:
 
 ```bash
-cargo run -- clean --raw /path/to/raw --compressed /path/to/jpeg --dry
+blood test
+blood check
+blood lint
+```
+
+Run the tool without building a binary first:
+
+```bash
+blood run -- clean --raw /path/to/raw --compressed /path/to/jpeg --dry
 ```

@@ -1,0 +1,197 @@
+/// Deletes JPEGs from one directory tree depending on whether a RAW file with the same relative
+/// path and file stem exists in another. Paths stay raw OS bytes from argv to `unlink`, so a file
+/// name that isn't UTF-8 is matched and deleted exactly.
+namespace photo_cleanup
+
+/// The line `--version` prints.
+priv const VERSION: str = "photo-cleanup 0.1.0"
+
+/// The RAW extensions looked for beside each JPEG, tried in lowercase and in uppercase.
+priv const RAW_EXTENSIONS: [str; 9] = ["raf", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raw"]
+
+/// The options both subcommands take.
+@derive(cli.Command)
+pub struct CleanArgs {
+    @cli.Command(short: "r", help: "The directory in which the raw files can be found")
+    pub raw: std.path.OsPath,
+    @cli.Command(short: "c", help: "The directory in which the compressed files can be found")
+    pub compressed: std.path.OsPath,
+    @cli.Command(help: "Do not delete files and instead output which files would be deleted")
+    pub dry: bool,
+    @cli.Command(short: "v", help: "Print detailed output for each file operation")
+    pub verbose: bool,
+    @cli.Command(help: "Print only summary output (suppresses per-file logs and dry-run lists)")
+    pub summary_only: bool,
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Deletes all JPEG images that have no matching RAW file.\n\nMatching files are identified by relative path and file name.")
+    Clean { args: CleanArgs },
+    @cli.Command(help: "Deletes all JPEG images that do have a matching RAW file.\n\nMatching files are identified by relative path and file name.")
+    CleanMatched { args: CleanArgs },
+}
+
+/// Which JPEGs a run deletes: those without a RAW file, or those with one.
+@derive(Copy, Eq, Show)
+pub enum DeleteMode { Orphaned, Matched }
+
+/// A JPEG found by [[find_jpegs]]: its full path, and its path below the compressed root.
+pub struct Jpeg {
+    pub path: std.path.OsPath,
+    pub rel: std.path.OsPath,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, walk.DarwinBulkSys } {
+        try {
+            match cli.try_parse_env_as<Command>("photo-cleanup", VERSION)? {
+                .Clean { args } => run_clean(args, .Orphaned)?,
+                .CleanMatched { args } => run_clean(args, .Matched)?,
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Error: $path: ${kind.message()}")
+                1
+            },
+            usage => cli.report(usage),
+        }
+    }
+}
+
+/// Checks both roots, then cleans. Answers the exit status.
+pub fn run_clean(args: CleanArgs, mode: DeleteMode) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys }
+    fails { std.sys.IoError }
+{
+    if !root_ok("Raw", args.raw) || !root_ok("Compressed", args.compressed) { return 1 }
+    clean_photos(args, mode)?
+    0
+}
+
+/// Whether `root` is a directory; says why on stderr when it isn't.
+priv fn root_ok(label: str, root: std.path.OsPath) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    match kind_of(root) {
+        .Some(.Dir) => return true,
+        .Some(_) => std.sys.Stdio.eprintln("Error: $label path is not a directory: ${root.to_str_lossy()}"),
+        .None => std.sys.Stdio.eprintln("Error: $label directory does not exist: ${root.to_str_lossy()}"),
+    }
+    false
+}
+
+/// What `path` is once symlinks are followed, or `.None` when it can't be read. `Fs.exists_os`
+/// won't do here: it counts a broken symlink as existing.
+priv fn kind_of(path: std.path.OsPath) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether `path` ends in `.jpg` or `.jpeg`, in any case.
+pub fn is_jpeg(path: std.path.OsPath) -> bool {
+    let .Some(ext) = path.extension() else { return false }
+    std.bytes.eq_ignore_ascii_case(ext, 0, ext.len, "jpg") || std.bytes.eq_ignore_ascii_case(ext, 0, ext.len, "jpeg")
+}
+
+/// Every regular JPEG file below `root`, in path order. Symlinks below `root` aren't followed and
+/// unreadable directories are skipped.
+pub fn find_jpegs(root: std.path.OsPath) -> Vec<Jpeg> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    // `pkg/walk` hides dotfiles and honours ignore files unless told otherwise.
+    let files = walk.RawWalk.new(walk.RawOptions {
+        roots: [std.path.OsPath.into_bytes(root.clone())],
+        hidden: true,
+        no_ignore: true,
+        enter_git: true,
+    })
+    let jpegs: Vec<Jpeg> = []
+    while files.next() is .Some(entry) {
+        let path = std.path.OsPath.from_bytes(entry.path.view_of())
+        if entry.kind is .File && is_jpeg(path) {
+            jpegs.push(Jpeg { path, rel: std.path.OsPath.from_bytes(entry.rel.view_of()) })
+        }
+    }
+    jpegs
+}
+
+/// The RAW file under `raw_root` with the same relative path and stem as `rel`, if there is one.
+pub fn find_matching_raw(rel: std.path.OsPath, raw_root: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let base = raw_root.join_path(rel)
+    for ext in RAW_EXTENSIONS {
+        for spelling in [ext.clone(), std.text.ascii_upper_str(ext)] {
+            let candidate = base.with_extension_str(spelling)?
+            if kind_of(candidate) is .Some(_) { return .Some(candidate) }
+        }
+    }
+    .None
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn clean_photos(args: CleanArgs, mode: DeleteMode)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys }
+    fails { std.sys.IoError }
+{
+    let per_file = args.verbose && !args.summary_only
+
+    say("Scanning for JPEG files in ${args.compressed.to_str_lossy()}...")?
+    let jpegs = find_jpegs(args.compressed)
+    let total = jpegs.len()
+    say("Found $total JPEG files")?
+
+    let to_delete: Vec<std.path.OsPath> = []
+    let matched: u64 = 0
+    for jpeg in move jpegs {
+        let raw = find_matching_raw(jpeg.rel, args.raw)
+        if raw is .Some(_) { matched += 1 }
+        if per_file {
+            match raw {
+                .Some(r) => say("MATCH ${jpeg.path.to_str_lossy()} -> ${r.to_str_lossy()}")?,
+                .None => say("NO_MATCH ${jpeg.path.to_str_lossy()}")?,
+            }
+        }
+        if raw.is_some() == (mode == .Matched) { to_delete.push(move jpeg.path) }
+    }
+
+    say("\nSummary:")?
+    say("  Total JPEG files: $total")?
+    say("  Files with matching RAW: $matched")?
+    say("  Files without matching RAW: ${total - matched}")?
+    say(match mode {
+        .Orphaned => "  Deleting orphaned JPEGs (no RAW).",
+        .Matched => "  Deleting matched JPEGs (has RAW).",
+    })?
+
+    if to_delete.is_empty() {
+        say(match mode {
+            .Orphaned => "\nNo files to delete. All JPEGs have corresponding RAW files.",
+            .Matched => "\nNo files to delete. No JPEGs have corresponding RAW files.",
+        })?
+    } else if !args.dry {
+        delete_files(to_delete, per_file)?
+    } else if args.summary_only {
+        say("\nDry run mode - ${to_delete.len()} files would be deleted.")?
+    } else {
+        say("\nDry run mode - files that would be deleted:")?
+        for path in to_delete { say("  ${path.to_str_lossy()}")? }
+    }
+}
+
+/// Deletes every file in `paths`, carrying on past the ones that fail.
+priv fn delete_files(paths: Vec<std.path.OsPath>, per_file: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    say("\nDeleting ${paths.len()} files...")?
+    let errors: u64 = 0
+    for path in paths {
+        let failure = (try std.sys.Fs.remove_os(path)).err()
+        if failure is .Some(e) {
+            errors += 1
+            std.sys.Stdio.eprintln("  Error deleting ${path.to_str_lossy()}: ${e.kind.message()}")
+        } else if per_file {
+            say("  Deleted: ${path.to_str_lossy()}")?
+        }
+    }
+    if errors > 0 {
+        std.sys.Stdio.eprintln("\nEncountered $errors errors during deletion")
+    } else {
+        say("\nSuccessfully deleted all ${paths.len()} files")?
+    }
+}

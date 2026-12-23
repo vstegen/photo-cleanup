@@ -1,0 +1,138 @@
+/// Runs the cleaner over real temporary directories: `pkg/walk` lists them through `std.os.Libc`,
+/// which `std.sys.MemFs` can't stand in for.
+namespace photo_cleanup
+
+/// Creates `files` below `dir`, with `raw/` and `jpeg/` always present.
+priv fn plant(dir: str, files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/raw")?
+    std.sys.Fs.make_dir_all("$dir/jpeg")?
+    for file in files {
+        let path = "$dir/$file"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+        std.sys.write_text(path, "")?
+    }
+}
+
+priv fn args_for(dir: str) -> CleanArgs {
+    CleanArgs {
+        raw: std.path.OsPath.from_str("$dir/raw"),
+        compressed: std.path.OsPath.from_str("$dir/jpeg"),
+        dry: false,
+        verbose: false,
+        summary_only: false,
+    }
+}
+
+/// The paths below `dir/jpeg` that [[find_jpegs]] still finds, joined with spaces.
+priv fn left(dir: str) -> str needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    let names = [jpeg.rel.to_str_lossy() for jpeg in find_jpegs(std.path.OsPath.from_str("$dir/jpeg"))]
+    std.text.join(names, " ")
+}
+
+test "is_jpeg accepts .jpg and .jpeg in any case" {
+    for name in ["a.jpg", "a.JPG", "b/c.JpEg", "x.y.jpeg"] { assert is_jpeg(std.path.OsPath.from_str(name)) }
+    for name in ["a.png", "jpg", ".jpg", "a.jpg.txt", "a"] { assert !is_jpeg(std.path.OsPath.from_str(name)) }
+}
+
+test "clean deletes only JPEGs without a RAW at the same relative path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, ["raw/a.raf", "raw/sub/b.CR3", "raw/c.nef", "jpeg/a.jpg", "jpeg/sub/b.JPEG", "jpeg/sub/c.jpg", "jpeg/d.jpg", "jpeg/note.txt"])?
+        assert run_clean(args_for(dir), .Orphaned)? == 0
+        assert left(dir) == "a.jpg sub/b.JPEG"
+        assert std.sys.Fs.exists("$dir/jpeg/note.txt")?
+        assert std.sys.Fs.exists("$dir/raw/c.nef")?
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("\nSuccessfully deleted all 2 files\n")
+    }
+}
+
+test "clean-matched deletes only JPEGs with a RAW" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, ["raw/a.raf", "jpeg/a.jpg", "jpeg/b.jpg"])?
+        assert run_clean(args_for(dir), .Matched)? == 0
+        assert left(dir) == "b.jpg"
+        assert std.sys.Fs.exists("$dir/raw/a.raf")?
+    }
+}
+
+test "a dry run lists the files and deletes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, ["raw/a.raf", "jpeg/a.jpg", "jpeg/b.jpg"])?
+        assert run_clean(CleanArgs { dry: true, ..args_for(dir) }, .Orphaned)? == 0
+        assert left(dir) == "a.jpg b.jpg"
+        assert std.sys.Stdio.Capture.stdout_text()?
+            == "Scanning for JPEG files in $dir/jpeg...\nFound 2 JPEG files\n\nSummary:\n  Total JPEG files: 2\n  Files with matching RAW: 1\n  Files without matching RAW: 1\n  Deleting orphaned JPEGs (no RAW).\n\nDry run mode - files that would be deleted:\n  $dir/jpeg/b.jpg\n"
+    }
+}
+
+test "hidden and ignored files count, symlinked files don't" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, ["jpeg/.git/a.jpg", "jpeg/.hidden/b.jpg", "jpeg/c.jpg"])?
+        std.sys.write_text("$dir/jpeg/.gitignore", "*.jpg\n")?
+        std.sys.write_text("$dir/jpeg/.ignore", "*.jpg\n")?
+        std.sys.Fs.symlink("c.jpg", "$dir/jpeg/link.jpg")?
+        assert left(dir) == ".git/a.jpg .hidden/b.jpg c.jpg"
+    }
+}
+
+test "a broken RAW symlink is no match" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, ["raw/b.raf"])?
+        std.sys.Fs.symlink("missing.raf", "$dir/raw/a.raf")?
+        let raw = std.path.OsPath.from_str("$dir/raw")
+        assert find_matching_raw(std.path.OsPath.from_str("a.jpg"), raw) is .None
+        assert find_matching_raw(std.path.OsPath.from_str("b.jpg"), raw) is .Some(_)
+    }
+}
+
+test "a name that isn't UTF-8 still matches its RAW" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, walk.DarwinBulkSys } {
+        // APFS refuses such names, so only Linux can hold one.
+        if !std.os.linux() { return }
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, [])?
+        let args = args_for(dir)
+        std.sys.Fs.write_os(args.raw.join(b"\xff1.raf"), [])?
+        std.sys.Fs.write_os(args.compressed.join(b"\xff1.jpg"), [])?
+        std.sys.Fs.write_os(args.compressed.join(b"\xff2.jpg"), [])?
+        assert run_clean(args, .Orphaned)? == 0
+        assert std.sys.Fs.exists_os(args.compressed.join(b"\xff1.jpg"))?
+        assert !std.sys.Fs.exists_os(args.compressed.join(b"\xff2.jpg"))?
+    }
+}
+
+test "a missing root is refused before anything is deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("photo-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        plant(dir, ["jpeg/a.jpg"])?
+        let args = CleanArgs { raw: std.path.OsPath.from_str("$dir/nope"), ..args_for(dir) }
+        assert run_clean(args, .Orphaned)? == 1
+        assert left(dir) == "a.jpg"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Raw directory does not exist: $dir/nope\n"
+    }
+}
+
+test "both subcommands read the same options" {
+    let clean = cli.parse<Command>(["clean", "-r", "raw", "-c", "jpeg", "--dry", "-v"])?
+    assert clean is .Clean { args: a } && a.raw.eq_bytes(b"raw") && a.compressed.eq_bytes(b"jpeg") && a.dry && a.verbose && !a.summary_only
+    let matched = cli.parse<Command>(["clean-matched", "--raw", "raw", "--compressed", "jpeg", "--summary-only"])?
+    assert matched is .CleanMatched { args: b } && b.summary_only && !b.dry
+}

@@ -1,0 +1,10 @@
+/// `photo-cleanup`: deletes JPEGs depending on whether a matching RAW file exists.
+Package {
+    name: "photo-cleanup"
+    version: "0.1.0"
+    entry: "photo_cleanup.main"
+    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    // No C symbols of our own: `walk` lists directories through `std.os.Libc`, an FFI layer.
+    ffi: Ffi {}
+    toolchain: "0.0.19"
+}
